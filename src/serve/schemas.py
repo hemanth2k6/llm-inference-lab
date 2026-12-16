@@ -46,6 +46,7 @@ class HealthResponse(BaseModel):
     """Response payload for GET /health."""
 
     status: str
+    backend: str
     model_name: str
     dtype: str
     device: str

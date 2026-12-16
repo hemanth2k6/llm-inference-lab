@@ -13,7 +13,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import StreamingResponse
 
 from src.bench.storage import MetricsStorage
-from src.serve.backends import GenerationStats, HFBaselineBackend
+from src.serve.backends import GenerationStats, InferenceBackend, create_backend
 from src.serve.config import Settings, load_settings
 from src.serve.schemas import (
     GenerateRequest,
@@ -33,36 +33,36 @@ def _format_sse(data: dict[str, Any], event: str | None = None) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Load settings, metrics storage, and the HF model once on startup."""
+    """Load settings, metrics storage, and the configured inference backend once on startup."""
     settings = load_settings()
     storage = MetricsStorage(settings.results_db_path, settings.results_csv_path)
-    backend = HFBaselineBackend(
-        model_name=settings.model_name,
-        dtype_name=settings.dtype,
-        device_name=settings.device,
-    )
+    backend = create_backend(settings)
 
     app.state.settings = settings
     app.state.storage = storage
     app.state.backend = backend
     app.state.inference_lock = threading.Lock()
-    yield
+    try:
+        yield
+    finally:
+        backend.close()
 
 
 app = FastAPI(
-    title="LLM Inference Serving Lab - Phase 1 Baseline",
-    version="0.1.0",
+    title="LLM Inference Serving Lab",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
 
 @app.get("/health", response_model=HealthResponse)
 def health(request: Request) -> HealthResponse:
-    """Return active model and runtime configuration."""
+    """Return active backend, model, and runtime configuration."""
     settings: Settings = request.app.state.settings
-    backend: HFBaselineBackend = request.app.state.backend
+    backend: InferenceBackend = request.app.state.backend
     return HealthResponse(
         status="ok",
+        backend=backend.backend_name,
         model_name=settings.model_name,
         dtype=backend.dtype_name,
         device=backend.device,
@@ -79,7 +79,7 @@ def generate(payload: GenerateRequest, request: Request) -> StreamingResponse:
 
     settings: Settings = request.app.state.settings
     storage: MetricsStorage = request.app.state.storage
-    backend: HFBaselineBackend = request.app.state.backend
+    backend: InferenceBackend = request.app.state.backend
     inference_lock: threading.Lock = request.app.state.inference_lock
 
     request_id = uuid.uuid4().hex
