@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment & IDE
+.env
+.env.*
+.vscode/
+.idea/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Model weights & local caches
+models/
+*.gguf
+*.bin
+*.safetensors
+
+# Generated benchmark artifacts (keep .gitkeep)
+results/*.csv
+results/*.db
+results/*.sqlite
+results/*.sqlite3
+results/*.png
+results/*.svg

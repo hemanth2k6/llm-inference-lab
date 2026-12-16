@@ -1,0 +1,16 @@
+# Serving API
+fastapi
+uvicorn[standard]
+pydantic
+
+# Baseline inference (Hugging Face FP16)
+torch
+transformers
+accelerate
+
+# Load testing & HTTP client
+httpx
+locust
+
+# Plotting
+matplotlib

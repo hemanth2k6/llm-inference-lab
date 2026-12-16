@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-inference-lab"
+version = "0.1.0"
+description = "Benchmarking streaming LLM serving across FP16, GGUF quantization, and continuous batching."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic",
+    "torch",
+    "transformers",
+    "accelerate",
+    "httpx",
+    "locust",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+vllm = ["vllm"]
+notebooks = ["jupyter", "ipykernel"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
