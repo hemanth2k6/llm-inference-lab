@@ -1,8 +1,12 @@
-"""Latency percentile and throughput aggregation functions (to be implemented)."""
+"""Latency percentile and throughput aggregation functions."""
 
+from collections import defaultdict
 from collections.abc import Sequence
+import csv
 from dataclasses import dataclass
+import math
 from pathlib import Path
+import statistics
 from typing import Any
 
 
@@ -35,7 +39,20 @@ def percentile(values: Sequence[float], q: float) -> float:
     Returns:
         The q-th percentile value.
     """
-    raise NotImplementedError
+    if not values:
+        raise ValueError("Cannot compute percentile of an empty sequence.")
+    if not (0.0 <= q <= 100.0):
+        raise ValueError(f"Percentile q must be in [0, 100], got {q}.")
+
+    sorted_vals = sorted(float(v) for v in values)
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+
+    pos = (q / 100.0) * (len(sorted_vals) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    frac = pos - lo
+    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
 def compute_throughput(
@@ -57,7 +74,17 @@ def compute_throughput(
     Returns:
         Tuple of (tokens_per_sec, requests_per_sec).
     """
-    raise NotImplementedError
+    if not (len(tokens_generated) == len(start_times_s) == len(end_times_s)):
+        raise ValueError("tokens_generated, start_times_s, and end_times_s must have equal length.")
+    if not tokens_generated:
+        return (0.0, 0.0)
+
+    wall_time_s = max(end_times_s) - min(start_times_s)
+    if wall_time_s <= 0.0:
+        return (0.0, 0.0)
+
+    total_tokens = sum(tokens_generated)
+    return (total_tokens / wall_time_s, len(tokens_generated) / wall_time_s)
 
 
 def summarize_repetition(rows: Sequence[dict[str, Any]]) -> dict[str, float]:
@@ -72,7 +99,44 @@ def summarize_repetition(rows: Sequence[dict[str, Any]]) -> dict[str, float]:
     Returns:
         Dictionary of summary metrics for that single repetition.
     """
-    raise NotImplementedError
+    ok_rows = [r for r in rows if r.get("status") == "ok"]
+    success_count = len(ok_rows)
+    error_count = len(rows) - success_count
+
+    if not ok_rows:
+        return {
+            "success_count": 0.0,
+            "error_count": float(error_count),
+            "ttft_p50_ms": 0.0,
+            "ttft_p95_ms": 0.0,
+            "ttft_p99_ms": 0.0,
+            "latency_p50_ms": 0.0,
+            "latency_p95_ms": 0.0,
+            "latency_p99_ms": 0.0,
+            "throughput_tok_per_s": 0.0,
+            "req_per_s": 0.0,
+        }
+
+    ttfts = [float(r["ttft_ms"]) for r in ok_rows]
+    latencies = [float(r["total_latency_ms"]) for r in ok_rows]
+    tokens = [int(r["tokens_generated"]) for r in ok_rows]
+    starts = [float(r["start_time_s"]) for r in ok_rows]
+    ends = [float(r["end_time_s"]) for r in ok_rows]
+
+    tok_per_s, req_per_s = compute_throughput(tokens, starts, ends)
+
+    return {
+        "success_count": float(success_count),
+        "error_count": float(error_count),
+        "ttft_p50_ms": percentile(ttfts, 50.0),
+        "ttft_p95_ms": percentile(ttfts, 95.0),
+        "ttft_p99_ms": percentile(ttfts, 99.0),
+        "latency_p50_ms": percentile(latencies, 50.0),
+        "latency_p95_ms": percentile(latencies, 95.0),
+        "latency_p99_ms": percentile(latencies, 99.0),
+        "throughput_tok_per_s": tok_per_s,
+        "req_per_s": req_per_s,
+    }
 
 
 def summarize_raw_csv(csv_path: Path) -> RunStats:
@@ -88,4 +152,40 @@ def summarize_raw_csv(csv_path: Path) -> RunStats:
     Returns:
         RunStats containing the median metrics across repetitions.
     """
-    raise NotImplementedError
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Raw CSV file not found: {csv_path}")
+
+    with csv_path.open("r", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+
+    if not rows:
+        raise ValueError(f"Raw CSV file is empty: {csv_path}")
+
+    config_name = rows[0]["config_name"]
+    concurrency = int(rows[0]["concurrency"])
+
+    by_rep: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_rep[int(row["repetition"])].append(row)
+
+    rep_summaries = [summarize_repetition(by_rep[rep]) for rep in sorted(by_rep)]
+    num_requests = int(statistics.median(len(by_rep[rep]) for rep in sorted(by_rep)))
+
+    def _med(key: str) -> float:
+        return round(float(statistics.median(s[key] for s in rep_summaries)), 3)
+
+    return RunStats(
+        config_name=config_name,
+        concurrency=concurrency,
+        num_requests=num_requests,
+        success_count=int(round(statistics.median(s["success_count"] for s in rep_summaries))),
+        error_count=int(round(statistics.median(s["error_count"] for s in rep_summaries))),
+        ttft_p50_ms=_med("ttft_p50_ms"),
+        ttft_p95_ms=_med("ttft_p95_ms"),
+        ttft_p99_ms=_med("ttft_p99_ms"),
+        latency_p50_ms=_med("latency_p50_ms"),
+        latency_p95_ms=_med("latency_p95_ms"),
+        latency_p99_ms=_med("latency_p99_ms"),
+        throughput_tok_per_s=_med("throughput_tok_per_s"),
+        req_per_s=_med("req_per_s"),
+    )

@@ -1,0 +1,10 @@
+Explain KV caching in transformer inference in two sentences.
+What is the difference between prefill and decode latency in LLM serving?
+Write a Python function to compute the median of a list of numbers.
+Summarize how continuous batching improves GPU utilization over static batching.
+Explain why 4-bit quantization reduces memory bandwidth pressure during token generation.
+List three tradeoffs between latency, throughput, and accuracy when serving LLMs.
+Write an SQL query to find the top 5 slowest requests from a metrics table.
+Explain what Time To First Token (TTFT) measures and why users care about it.
+Describe how PagedAttention reduces KV cache fragmentation in vLLM.
+Compare FP16, INT8, and 4-bit weight representations in terms of memory footprint.

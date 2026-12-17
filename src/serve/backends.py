@@ -1,6 +1,7 @@
 """Inference backend adapters for Hugging Face FP16, llama.cpp GGUF, and vLLM."""
 
-from collections.abc import Iterator
+import asyncio
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 import json
 import queue
@@ -56,24 +57,23 @@ class GenerationStats:
 
 
 class InferenceBackend(Protocol):
-    """Common interface implemented by all serving backends."""
+    """Common async interface implemented by all serving backends."""
 
     backend_name: str
     dtype_name: str
     device: str
 
-    def stream_tokens(
+    async def astream_tokens(
         self,
         prompt: str,
         max_tokens: int,
         temperature: float,
         stats: GenerationStats,
-        stop_event: threading.Event,
-    ) -> Iterator[str]:
+    ) -> AsyncIterator[str]:
         """Yield text chunks token-by-token and populate stats."""
         ...
 
-    def close(self) -> None:
+    async def aclose(self) -> None:
         """Release backend resources on server shutdown."""
         ...
 
@@ -86,7 +86,6 @@ class _TokenIdStreamer(BaseStreamer):
         self._prompt_seen = False
 
     def put(self, value: torch.Tensor) -> None:
-        # model.generate invokes put() once with the full prompt before decoding starts.
         if not self._prompt_seen:
             self._prompt_seen = True
             return
@@ -134,7 +133,7 @@ class HFBaselineBackend:
         ).to(self.device)
         self.model.eval()
 
-    def stream_tokens(
+    def _sync_stream_tokens(
         self,
         prompt: str,
         max_tokens: int,
@@ -142,7 +141,6 @@ class HFBaselineBackend:
         stats: GenerationStats,
         stop_event: threading.Event,
     ) -> Iterator[str]:
-        """Run greedy or sampled generation in a worker thread and yield text deltas per token."""
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
         streamer = _TokenIdStreamer()
 
@@ -184,7 +182,6 @@ class HFBaselineBackend:
                 stats.tokens_generated = len(generated_ids)
 
                 decoded = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
-                # Hold incomplete multi-byte UTF-8 sequences until the following token completes them.
                 if decoded.endswith("\ufffd"):
                     continue
 
@@ -193,7 +190,6 @@ class HFBaselineBackend:
                     emitted_len = len(decoded)
                     yield delta
 
-            # Flush any trailing text if generation ended right after a partial sequence.
             if generated_ids:
                 final_decoded = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
                 tail = final_decoded[emitted_len:]
@@ -206,12 +202,40 @@ class HFBaselineBackend:
         if stats.error is not None:
             raise stats.error
 
-    def close(self) -> None:
+    async def astream_tokens(
+        self,
+        prompt: str,
+        max_tokens: int,
+        temperature: float,
+        stats: GenerationStats,
+    ) -> AsyncIterator[str]:
+        """Bridge sync HF token queue cleanly onto asyncio without blocking the event loop."""
+        stop_event = threading.Event()
+        gen = self._sync_stream_tokens(prompt, max_tokens, temperature, stats, stop_event)
+        sentinel = object()
+
+        def _next_or_sentinel() -> str | object:
+            try:
+                return next(gen)
+            except StopIteration:
+                return sentinel
+
+        try:
+            while True:
+                chunk = await asyncio.to_thread(_next_or_sentinel)
+                if chunk is sentinel:
+                    break
+                yield str(chunk)
+        finally:
+            stop_event.set()
+            gen.close()
+
+    async def aclose(self) -> None:
         """No persistent network handles to close for in-process HF backend."""
 
 
 class LlamaCppBackend:
-    """Proxy backend forwarding requests to llama.cpp's llama-server /completion SSE API."""
+    """Async SSE proxy backend forwarding requests to llama.cpp llama-server /completion."""
 
     backend_name = "llamacpp"
 
@@ -220,20 +244,19 @@ class LlamaCppBackend:
         self.model_name = model_name
         self.dtype_name = "gguf"
         self.device = f"llamacpp@{self.base_url}"
-        self.client = httpx.Client(
-            timeout=httpx.Timeout(connect=10.0, read=timeout_s, write=10.0, pool=timeout_s)
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=timeout_s, write=10.0, pool=timeout_s),
+            limits=httpx.Limits(max_connections=256, max_keepalive_connections=128),
         )
 
-    def stream_tokens(
+    async def astream_tokens(
         self,
         prompt: str,
         max_tokens: int,
         temperature: float,
         stats: GenerationStats,
-        stop_event: threading.Event,
-    ) -> Iterator[str]:
+    ) -> AsyncIterator[str]:
         """Forward prompt to llama-server /completion and re-yield SSE content chunks."""
-        # Disable prompt KV caching and repeat penalty so prefill/greedy match HF baseline.
         payload: dict[str, Any] = {
             "prompt": prompt,
             "n_predict": max_tokens,
@@ -246,12 +269,13 @@ class LlamaCppBackend:
         chunk_count = 0
         predicted_tokens: int | None = None
 
-        with self.client.stream("POST", f"{self.base_url}/completion", json=payload) as response:
+        async with self.client.stream(
+            "POST",
+            f"{self.base_url}/completion",
+            json=payload,
+        ) as response:
             response.raise_for_status()
-            for raw_line in response.iter_lines():
-                if stop_event.is_set():
-                    break
-
+            async for raw_line in response.aiter_lines():
                 line = raw_line.strip()
                 if not line or not line.startswith("data:"):
                     continue
@@ -262,7 +286,6 @@ class LlamaCppBackend:
 
                 data = json.loads(data_str)
 
-                # llama.cpp emits tokens_predicted or timings.predicted_n on final chunks.
                 if "tokens_predicted" in data and data["tokens_predicted"] is not None:
                     predicted_tokens = int(data["tokens_predicted"])
                 elif isinstance(data.get("timings"), dict) and "predicted_n" in data["timings"]:
@@ -283,9 +306,88 @@ class LlamaCppBackend:
             predicted_tokens if predicted_tokens is not None else chunk_count
         )
 
-    def close(self) -> None:
-        """Close the underlying HTTP client."""
-        self.client.close()
+    async def aclose(self) -> None:
+        """Close the underlying async HTTP client."""
+        await self.client.aclose()
+
+
+class VLLMBackend:
+    """Async SSE proxy backend forwarding requests to vLLM's OpenAI /v1/completions API."""
+
+    backend_name = "vllm"
+
+    def __init__(
+        self,
+        base_url: str,
+        model_name: str,
+        dtype_name: str,
+        timeout_s: float = 300.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model_name = model_name
+        self.dtype_name = dtype_name
+        self.device = f"vllm@{self.base_url}"
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=timeout_s, write=10.0, pool=timeout_s),
+            limits=httpx.Limits(max_connections=256, max_keepalive_connections=128),
+        )
+
+    async def astream_tokens(
+        self,
+        prompt: str,
+        max_tokens: int,
+        temperature: float,
+        stats: GenerationStats,
+    ) -> AsyncIterator[str]:
+        """Forward prompt to vLLM /v1/completions and re-yield streamed text chunks."""
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+
+        chunk_count = 0
+        usage_tokens: int | None = None
+
+        async with self.client.stream(
+            "POST",
+            f"{self.base_url}/v1/completions",
+            json=payload,
+        ) as response:
+            response.raise_for_status()
+            async for raw_line in response.aiter_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+
+                data_str = line.removeprefix("data:").strip()
+                if data_str == "[DONE]":
+                    break
+
+                data = json.loads(data_str)
+
+                usage = data.get("usage")
+                if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                    usage_tokens = int(usage["completion_tokens"])
+
+                choices = data.get("choices") or []
+                if choices:
+                    text = choices[0].get("text")
+                    if text:
+                        chunk_count += 1
+                        stats.tokens_generated = (
+                            usage_tokens if usage_tokens is not None else chunk_count
+                        )
+                        yield str(text)
+
+        stats.tokens_generated = usage_tokens if usage_tokens is not None else chunk_count
+
+    async def aclose(self) -> None:
+        """Close the underlying async HTTP client."""
+        await self.client.aclose()
 
 
 def create_backend(settings: Settings) -> InferenceBackend:
@@ -300,5 +402,11 @@ def create_backend(settings: Settings) -> InferenceBackend:
         return LlamaCppBackend(
             base_url=settings.llamacpp_url,
             model_name=settings.model_name,
+        )
+    if settings.backend == "vllm":
+        return VLLMBackend(
+            base_url=settings.vllm_url,
+            model_name=settings.model_name,
+            dtype_name=settings.dtype,
         )
     raise ValueError(f"Unsupported backend: {settings.backend}")

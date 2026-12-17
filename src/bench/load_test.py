@@ -287,10 +287,10 @@ async def run_load_test(
     prompts = load_prompts(prompt_file)
     output_path = results_dir / f"raw_{config_name}_{concurrency}.csv"
 
-    timeout = httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=300.0)
+    timeout = httpx.Timeout(connect=10.0, read=600.0, write=10.0, pool=600.0)
     limits = httpx.Limits(
-        max_connections=max(concurrency * 2, 100),
-        max_keepalive_connections=concurrency,
+        max_connections=max(concurrency * 2, 128),
+        max_keepalive_connections=max(concurrency, 64),
     )
 
     all_rows: list[RawRequestRow] = []

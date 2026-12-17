@@ -1,0 +1,35 @@
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    container_name: llm-lab-vllm
+    ports:
+      - "8001:8001"
+    volumes:
+      - ~/.cache/huggingface:/root/.cache/huggingface
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HUGGING_FACE_HUB_TOKEN:-}
+    command:
+      - --model
+      - ${MODEL_NAME:-Qwen/Qwen2.5-1.5B-Instruct}
+      - --dtype
+      - ${DTYPE:-float16}
+      - --max-model-len
+      - ${MAX_MODEL_LEN:-2048}
+      - --no-enable-prefix-caching
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+    ipc: host
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

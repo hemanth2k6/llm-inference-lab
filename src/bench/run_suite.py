@@ -16,7 +16,7 @@ from src.bench.quality import DEFAULT_SEED, QualityReport, run_quality_eval
 from src.bench.stats import RunStats, summarize_raw_csv
 
 
-CONCURRENCY_LEVELS: tuple[int, ...] = (1, 4, 16, 32)
+CONCURRENCY_LEVELS: tuple[int, ...] = (1, 4, 16, 32, 64)
 REPETITIONS: int = 3
 FIXED_TEMPERATURE: float = 0.0
 
@@ -158,8 +158,9 @@ def run_suite(
     gpu_index: int,
     server_pid: int | None,
     results_dir: Path,
+    concurrency_levels: tuple[int, ...] = CONCURRENCY_LEVELS,
 ) -> Path:
-    """Execute load sweeps at [1, 4, 16, 32], sample memory, compute stats & quality."""
+    """Execute load sweeps at [1, 4, 16, 32, 64], sample memory, compute stats & quality."""
     summary_path = results_dir / "summary.csv"
     hardware = _detect_hardware()
     _verify_invariants(summary_path, max_tokens, prompt_file, hardware)
@@ -169,7 +170,7 @@ def run_suite(
     raw_csv_paths: list[Path] = []
     peak_mem_by_concurrency: dict[int, float] = {}
 
-    for concurrency in CONCURRENCY_LEVELS:
+    for concurrency in concurrency_levels:
         print(
             f"[{config_name} | {resolved_backend}] Running load_test: concurrency={concurrency}, "
             f"requests={num_requests} x {REPETITIONS} reps (with 1 warmup)..."
@@ -248,8 +249,18 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run load tests across concurrency [1, 4, 16, 32], memory, stats, and quality."
     )
-    parser.add_argument("--config-name", required=True, help="Config label (e.g., hf-fp16, q8_0, q4_k_m).")
-    parser.add_argument("--backend", default=None, choices=["hf", "llamacpp"], help="Backend name.")
+    parser.add_argument("--config-name", required=True, help="Config label (e.g., hf-fp16, vllm-fp16).")
+    parser.add_argument(
+        "--backend",
+        default=None,
+        choices=["hf", "llamacpp", "vllm"],
+        help="Backend name.",
+    )
+    parser.add_argument(
+        "--concurrency-levels",
+        default="1,4,16,32,64",
+        help="Comma-separated concurrency levels (default: 1,4,16,32,64).",
+    )
     parser.add_argument("--url", default="http://localhost:8000/generate", help="Endpoint URL.")
     parser.add_argument("--num-requests", type=int, default=20, help="Requests per repetition.")
     parser.add_argument("--max-tokens", type=int, default=128, help="Fixed max_tokens across configs.")
@@ -281,6 +292,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     """CLI entrypoint."""
     args = parse_args()
+    concurrency_levels = tuple(
+        int(x.strip()) for x in args.concurrency_levels.split(",") if x.strip()
+    )
     summary_path = run_suite(
         config_name=args.config_name,
         backend_name=args.backend,
@@ -299,6 +313,7 @@ def main() -> None:
         gpu_index=args.gpu_index,
         server_pid=args.server_pid,
         results_dir=args.results_dir,
+        concurrency_levels=concurrency_levels,
     )
     print(f"Updated summary metrics at {summary_path}")
 

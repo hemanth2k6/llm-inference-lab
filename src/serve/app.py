@@ -1,10 +1,10 @@
 """FastAPI application exposing streaming text generation and health/metrics endpoints."""
 
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 import json
-import threading
 import time
 from typing import Any
 import uuid
@@ -41,16 +41,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.settings = settings
     app.state.storage = storage
     app.state.backend = backend
-    app.state.inference_lock = threading.Lock()
+    app.state.inference_lock = asyncio.Lock()
     try:
         yield
     finally:
-        backend.close()
+        await backend.aclose()
 
 
 app = FastAPI(
     title="LLM Inference Serving Lab",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -72,7 +72,7 @@ def health(request: Request) -> HealthResponse:
 
 
 @app.post("/generate")
-def generate(payload: GenerateRequest, request: Request) -> StreamingResponse:
+async def generate(payload: GenerateRequest, request: Request) -> StreamingResponse:
     """Stream generated tokens over SSE and log per-request latency metrics."""
     # Capture start time immediately when the request enters the endpoint.
     request_start = time.perf_counter()
@@ -80,7 +80,7 @@ def generate(payload: GenerateRequest, request: Request) -> StreamingResponse:
     settings: Settings = request.app.state.settings
     storage: MetricsStorage = request.app.state.storage
     backend: InferenceBackend = request.app.state.backend
-    inference_lock: threading.Lock = request.app.state.inference_lock
+    inference_lock: asyncio.Lock = request.app.state.inference_lock
 
     request_id = uuid.uuid4().hex
     max_tokens = (
@@ -89,20 +89,19 @@ def generate(payload: GenerateRequest, request: Request) -> StreamingResponse:
         else settings.max_tokens_default
     )
 
-    def event_stream() -> Iterator[str]:
-        stop_event = threading.Event()
+    async def event_stream() -> AsyncIterator[str]:
         stats = GenerationStats()
         first_token_time: float | None = None
 
-        # Enforce strictly one active inference request at a time.
-        with inference_lock:
+        # Serialize requests for non-batched baselines; allow full concurrency for vLLM / batched mode.
+        lock_ctx = nullcontext() if settings.allow_concurrency else inference_lock
+        async with lock_ctx:
             try:
-                for token_text in backend.stream_tokens(
+                async for token_text in backend.astream_tokens(
                     prompt=payload.prompt,
                     max_tokens=max_tokens,
                     temperature=payload.temperature,
                     stats=stats,
-                    stop_event=stop_event,
                 ):
                     if first_token_time is None:
                         first_token_time = time.perf_counter()
@@ -139,7 +138,7 @@ def generate(payload: GenerateRequest, request: Request) -> StreamingResponse:
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 config_name=settings.config_name,
             )
-            storage.record(metric)
+            await asyncio.to_thread(storage.record, metric)
 
             yield _format_sse(
                 {
